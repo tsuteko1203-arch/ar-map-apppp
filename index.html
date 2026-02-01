@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AR Map Measure</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body, html { margin: 0; padding: 0; height: 100%; overflow: hidden; font-family: sans-serif; }
+        
+        /* カメラ映像表示エリア */
+        #camera-container {
+            position: absolute; top: 0; left: 0; width: 100%; height: 60%;
+            background: #000; overflow: hidden;
+        }
+        video {
+            width: 100%; height: 100%; object-fit: cover;
+        }
+        
+        /* 照準（クロスヘア） */
+        #crosshair {
+            position: absolute; top: 50%; left: 50%;
+            width: 20px; height: 20px;
+            border-left: 2px solid red; border-top: 2px solid red;
+            transform: translate(-50%, -50%) rotate(0deg);
+            z-index: 10;
+        }
+        #crosshair::after {
+            content: ''; position: absolute; top: -10px; left: -10px;
+            width: 40px; height: 40px;
+            border-right: 2px solid red; border-bottom: 2px solid red;
+        }
+
+        /* 地図エリア */
+        #map {
+            position: absolute; bottom: 0; left: 0; width: 100%; height: 40%;
+            z-index: 5; border-top: 3px solid #fff;
+        }
+
+        /* 操作パネル */
+        #ui-layer {
+            position: absolute; top: 10px; left: 10px; right: 10px;
+            z-index: 20; color: white; text-shadow: 1px 1px 2px black;
+            pointer-events: none; /* ボタン以外はクリック透過 */
+        }
+        .info-box {
+            background: rgba(0, 0, 0, 0.5); padding: 5px; border-radius: 5px; margin-bottom: 5px;
+            font-size: 12px;
+        }
+        button {
+            pointer-events: auto;
+            background: #007bff; color: white; border: none; padding: 10px 20px;
+            border-radius: 20px; font-size: 16px; margin-top: 10px; cursor: pointer;
+        }
+        button:active { background: #0056b3; }
+        
+        /* iOS用の許可ボタン */
+        #ios-permission {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.8); z-index: 100;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            color: white; text-align: center;
+        }
+        #ios-permission.hidden { display: none; }
+    </style>
+</head>
+<body>
+
+    <div id="ios-permission">
+        <p>AR機能を使うために<br>センサーの使用を許可してください</p>
+        <button onclick="requestSensors()">許可して開始</button>
+    </div>
+
+    <div id="ui-layer">
+        <div class="info-box">
+            <div>撮影高さ: <input type="number" id="phone-height" value="1.5" step="0.1" style="width:50px; pointer-events:auto;"> m</div>
+            <div>傾き: <span id="debug-beta">0</span>° | 方位: <span id="debug-alpha">0</span>°</div>
+            <div>推定距離: <span id="result-distance">--</span> m</div>
+        </div>
+        <button onclick="measureAndPlot()" style="width: 100%;">📍 計測してマップに表示</button>
+    </div>
+
+    <div id="camera-container">
+        <video id="video" autoplay playsinline></video>
+        <div id="crosshair"></div>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // 変数定義
+        let map, userMarker, targetMarker, line;
+        let currentLat = 0, currentLng = 0;
+        let deviceAlpha = 0; // 方位 (0-360)
+        let deviceBeta = 0;  // 前後の傾き (-180 to 180)
+
+        // 1. カメラの起動
+        async function initCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: "environment" } 
+                });
+                const video = document.getElementById('video');
+                video.srcObject = stream;
+            } catch (err) {
+                alert("カメラの起動に失敗しました: " + err);
+            }
+        }
+
+        // 2. 地図の初期化 (Leaflet + OpenStreetMap)
+        function initMap() {
+            map = L.map('map').setView([35.6812, 139.7671], 15); // 初期値: 東京駅周辺
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; OpenStreetMap contributors'
+            }).addTo(map);
+        }
+
+        // 3. センサー初期化 (iOS対応)
+        function requestSensors() {
+            document.getElementById('ios-permission').classList.add('hidden');
+            
+            // iOS 13+ の場合
+            if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+                DeviceOrientationEvent.requestPermission()
+                    .then(permissionState => {
+                        if (permissionState === 'granted') {
+                            window.addEventListener('deviceorientation', handleOrientation);
+                        } else {
+                            alert("センサー許可が拒否されました");
+                        }
+                    })
+                    .catch(console.error);
+            } else {
+                // Android / 古いiOS
+                window.addEventListener('deviceorientation', handleOrientation);
+            }
+            
+            initCamera();
+            initMap();
+            watchPosition();
+        }
+
+        // センサーの値更新
+        function handleOrientation(event) {
+            // AndroidとiOSで方位の扱いが違うが、簡易的にalphaを使用
+            // ※厳密な補正はWebkitCompassHeading等が必要だが今回は簡略化
+            if(event.webkitCompassHeading) {
+                // iOS
+                deviceAlpha = event.webkitCompassHeading;
+            } else {
+                // Android (絶対方位が取れない場合がある)
+                deviceAlpha = 360 - event.alpha; 
+            }
+            
+            deviceBeta = event.beta; // スマホを立てると90度、寝かせると0度
+
+            document.getElementById('debug-alpha').innerText = Math.round(deviceAlpha);
+            document.getElementById('debug-beta').innerText = Math.round(deviceBeta);
+        }
+
+        // GPS位置情報の監視
+        function watchPosition() {
+            if (navigator.geolocation) {
+                navigator.geolocation.watchPosition(pos => {
+                    currentLat = pos.coords.latitude;
+                    currentLng = pos.coords.longitude;
+                    
+                    // 地図上の現在地マーカー更新
+                    if (!userMarker) {
+                        userMarker = L.marker([currentLat, currentLng]).addTo(map).bindPopup("現在地").openPopup();
+                        map.setView([currentLat, currentLng]);
+                    } else {
+                        userMarker.setLatLng([currentLat, currentLng]);
+                    }
+                }, err => {
+                    console.warn("GPS ERROR: " + err.message);
+                }, { enableHighAccuracy: true });
+            } else {
+                alert("GPSが使えません");
+            }
+        }
+
+        // 4. 計算と描画ロジック
+        function measureAndPlot() {
+            if(currentLat === 0) { alert("現在地を取得中です..."); return; }
+
+            // A. 距離の簡易計算 (三角測量)
+            // 高さh / tan(カメラの角度) = 距離d
+            // スマホを垂直(90度)に持ったとき、地面を見ると角度は減る
+            // Betaが90に近いと遠く、0に近いと真下。
+            // 簡易式: 傾き角(theta) = 90 - beta
+            
+            const height = parseFloat(document.getElementById('phone-height').value);
+            let angleInDegrees = deviceBeta; 
+            
+            // 補正: 通常スマホを持って構えると betaは 45〜85度くらいになる
+            // 地面への角度 = 90 - beta (90度が真正面として)
+            let depressionAngle = 90 - angleInDegrees; 
+            if (depressionAngle <= 0) depressionAngle = 1; // 0割防止
+
+            // ラジアン変換
+            const rad = depressionAngle * (Math.PI / 180);
+            
+            // 距離計算 (メートル)
+            let distance = height / Math.tan(rad);
+            
+            // あまりに遠い場合やマイナスの補正
+            if(distance < 0 || distance > 500) distance = 500; // 最大500m制限
+            
+            document.getElementById('result-distance').innerText = distance.toFixed(1);
+
+            // B. ターゲット座標の計算 (Vincenty法の簡易版: Haversineの逆)
+            const R = 6371000; // 地球の半径 (m)
+            const d = distance;
+            const brng = deviceAlpha * (Math.PI / 180); // 方位ラジアン
+            const lat1 = currentLat * (Math.PI / 180);
+            const lon1 = currentLng * (Math.PI / 180);
+
+            const lat2 = Math.asin(Math.sin(lat1) * Math.cos(d / R) +
+                        Math.cos(lat1) * Math.sin(d / R) * Math.cos(brng));
+            const lon2 = lon1 + Math.atan2(Math.sin(brng) * Math.sin(d / R) * Math.cos(lat1),
+                        Math.cos(d / R) - Math.sin(lat1) * Math.sin(lat2));
+
+            const targetLat = lat2 * (180 / Math.PI);
+            const targetLng = lon2 * (180 / Math.PI);
+
+            // C. 地図に描画
+            if (targetMarker) map.removeLayer(targetMarker);
+            if (line) map.removeLayer(line);
+
+            targetMarker = L.marker([targetLat, targetLng], {icon: redIcon}).addTo(map)
+                .bindPopup("ターゲット位置<br>距離: " + distance.toFixed(1) + "m").openPopup();
+
+            line = L.polyline([
+                [currentLat, currentLng],
+                [targetLat, targetLng]
+            ], {color: 'red', weight: 3, opacity: 0.7, dashArray: '5, 10'}).addTo(map);
+
+            // 全体が見えるようにズーム
+            const bounds = L.latLngBounds([
+                [currentLat, currentLng],
+                [targetLat, targetLng]
+            ]);
+            map.fitBounds(bounds, {padding: [50, 50]});
+        }
+
+        // 赤いピンの定義
+        const redIcon = new L.Icon({
+            iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png',
+            shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+            iconSize: [25, 41], iconAnchor: [12, 41], popupAnchor: [1, -34], shadowSize: [41, 41]
+        });
+
+    </script>
+</body>
+</html>
